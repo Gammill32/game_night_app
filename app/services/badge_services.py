@@ -9,7 +9,6 @@ import logging
 from datetime import date
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
@@ -24,6 +23,7 @@ from app.models import (
     Player,
     Result,
 )
+from app.services.db_utils import add_unless_duplicate
 
 logger = logging.getLogger(__name__)
 
@@ -690,7 +690,8 @@ def _check_the_oracle(person_id: int, game_night_id: int) -> bool:
 
 
 def _check_founding_member(person_id: int, game_night_id: int) -> bool:
-    """Among the first 5 people to play, by the date of their first night.
+    """Among the first 5 people to play, by the date of the first night they
+    played a game (attending without playing doesn't count).
 
     Everyone debuting on the same night ties, so a big first night can make
     more than five founders; row order (the old tie-break) was arbitrary.
@@ -698,6 +699,7 @@ def _check_founding_member(person_id: int, game_night_id: int) -> bool:
     debut = (
         db.session.query(Player.people_id, func.min(GameNight.date).label("first"))
         .join(GameNight, GameNight.id == Player.game_night_id)
+        .join(Result, Result.player_id == Player.id)
         .filter(GameNight.final.is_(True))
         .group_by(Player.people_id)
         .subquery()
@@ -795,25 +797,29 @@ def evaluate_badges_for_night(game_night_id: int) -> None:
                     )
                     continue
 
-                if earned:
-                    try:
-                        with db.session.begin_nested():
-                            db.session.add(
-                                PersonBadge(
-                                    person_id=person_id,
-                                    badge_id=badge.id,
-                                    game_night_id=night_id_to_store,
-                                )
-                            )
-                    except IntegrityError:
-                        # Already earned — unique constraint fired, skip silently
-                        continue
+                if not earned:
+                    continue
+                try:  # already held: the constraint says so, and that's fine
+                    add_unless_duplicate(
+                        PersonBadge(
+                            person_id=person_id, badge_id=badge.id, game_night_id=night_id_to_store
+                        ),
+                        "uq_person_badge",
+                    )
+                except Exception:  # one bad award mustn't undo the night's others
+                    logger.exception("Awarding %s to person %s failed", badge_key, person_id)
 
         db.session.commit()
 
     except Exception:
         db.session.rollback()
         logger.exception("Badge evaluation failed for game night %s", game_night_id)
+
+
+# Judged on today's data (games owned now, who's active now), not on a night's
+# history: re-judging old nights would date them wrongly or take back awards that
+# were right when earned. recheck leaves them alone; finalizing still awards them.
+_JUDGED_ON_TODAY = {"collector", "social_butterfly"}
 
 
 def recheck_badges(apply: bool) -> list[dict]:
@@ -823,16 +829,15 @@ def recheck_badges(apply: bool) -> list[dict]:
     earned each one, then compares with what's stored: awards that no longer
     qualify are removed, missing ones are added (dated to that first night),
     and awards that still qualify are left exactly as they are. Badges with
-    no checker are ignored. Unlike finalizing a night, a checker error is
+    no checker, and those in _JUDGED_ON_TODAY, are ignored. Unlike finalizing a night, a checker error is
     raised, so a failing check can never read as "doesn't qualify" and
     remove an award. With apply=False nothing is written.
 
     Returns one entry per badge with changes, in badge order:
     {"badge": name, "added": [(person name, night date)], "removed": [person name]}.
     """
-    badges = {
-        b.key: b for b in db.session.query(Badge).filter(Badge.key.in_(_BADGE_REGISTRY)).all()
-    }
+    keys = set(_BADGE_REGISTRY) - _JUDGED_ON_TODAY
+    badges = {b.key: b for b in db.session.query(Badge).filter(Badge.key.in_(keys)).all()}
     nights = (
         db.session.query(GameNight)
         .filter(GameNight.final.is_(True))
@@ -910,6 +915,18 @@ def get_person_badges(person_id: int) -> list:
         .options(joinedload(PersonBadge.badge), joinedload(PersonBadge.game_night))
         .outerjoin(GameNight, PersonBadge.game_night_id == GameNight.id)
         .order_by(GameNight.date.desc().nullslast(), PersonBadge.earned_at.desc())
+        .all()
+    )
+
+
+def newest_awards(person_id: int, limit: int) -> list:
+    """A person's most recent awards, newest first, with their badges loaded."""
+    return (
+        db.session.query(PersonBadge)
+        .filter_by(person_id=person_id)
+        .options(joinedload(PersonBadge.badge))
+        .order_by(PersonBadge.id.desc())
+        .limit(limit)
         .all()
     )
 
